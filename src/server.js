@@ -1,20 +1,24 @@
 /**
  * server.js
- * Zoom Presenter Bot — runs entirely server-side.
+ * Zoom Presenter Bot — Webhook Only edition.
  *
  * Flow:
- *  1. Zoom fires a "meeting.started" webhook to POST /webhook
- *  2. We verify the request is genuinely from Zoom (signature check)
- *  3. If it matches our configured meeting ID, we start a timer
- *  4. After PICK_DELAY_SECONDS, we fetch the live participant list
- *  5. Pick one at random, post the result to the meeting chat
- *  6. Everyone sees it — no app install needed on their end
+ *  1. Zoom fires participant_joined events as people enter the meeting
+ *  2. We collect participants in memory
+ *  3. After PICK_DELAY_SECONDS from the first join, we pick one at random
+ *  4. The result is logged to the server console and available via GET /result
+ *  5. No Zoom API credentials needed — only the webhook secret token
  */
 
 import 'dotenv/config'
 import express from 'express'
 import crypto from 'crypto'
-import { getMeetingParticipants, sendChatToEveryone } from './zoom.js'
+import {
+  addParticipant,
+  removeParticipant,
+  getParticipants,
+  clearMeeting,
+} from './zoom.js'
 import { pickRandom, buildAnnouncement } from './picker.js'
 
 const app = express()
@@ -25,24 +29,17 @@ const TARGET_MEETING_ID  = process.env.ZOOM_MEETING_ID    ?? ''
 const PICK_DELAY_SECONDS = Number(process.env.PICK_DELAY_SECONDS ?? 120)
 const WEBHOOK_SECRET     = process.env.ZOOM_WEBHOOK_SECRET_TOKEN ?? ''
 
-// One-shot guard — ensures we only run once per meeting session
 let hasPickedForCurrentSession = false
 let pickTimer = null
+let lastPickResult = null
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-/**
- * verifyZoomWebhook
- * Validates that the incoming request really came from Zoom.
- * Zoom signs every webhook with HMAC-SHA256 using your secret token.
- * Reject anything that doesn't match — prevents spoofed triggers.
- */
 function verifyZoomWebhook(req) {
-  const timestamp  = req.headers['x-zm-request-timestamp']
-  const signature  = req.headers['x-zm-signature']
+  const timestamp = req.headers['x-zm-request-timestamp']
+  const signature = req.headers['x-zm-signature']
   if (!timestamp || !signature) return false
 
-  // Reject requests older than 5 minutes (replay attack protection)
   const ageSeconds = (Date.now() / 1000) - Number(timestamp)
   if (ageSeconds > 300) {
     console.warn('[Webhook] Rejected — request is too old:', ageSeconds, 's')
@@ -54,46 +51,40 @@ function verifyZoomWebhook(req) {
   return hashForVerify === signature
 }
 
-/**
- * runPresenterPicker
- * Waits PICK_DELAY_SECONDS, then picks and announces.
- * Called once when the target meeting starts.
- */
-async function runPresenterPicker(meetingId) {
-  console.log(`[Bot] Meeting ${meetingId} started. Picking presenter in ${PICK_DELAY_SECONDS}s…`)
+function matchesMeeting(meetingId) {
+  return String(meetingId).replace(/\s/g, '') === String(TARGET_MEETING_ID).replace(/\s/g, '')
+}
 
-  pickTimer = setTimeout(async () => {
-    try {
-      // Fetch live participants at the moment of picking
-      const participants = await getMeetingParticipants(meetingId)
+function startPickTimer(meetingId) {
+  if (pickTimer || hasPickedForCurrentSession) return
 
-      if (!participants.length) {
-        console.warn('[Bot] No participants found — skipping pick.')
-        return
-      }
+  console.log(`[Bot] Starting ${PICK_DELAY_SECONDS}s countdown to pick a presenter…`)
 
-      const winner      = pickRandom(participants)
-      const message     = buildAnnouncement(winner.name, participants.length)
+  pickTimer = setTimeout(() => {
+    const participants = getParticipants(meetingId)
 
-      console.log(`[Bot] Picked: ${winner.name} (from ${participants.length} participants)`)
-
-      await sendChatToEveryone(meetingId, message)
-
-      console.log('[Bot] Announcement sent to all participants. ✓')
-      hasPickedForCurrentSession = true
-
-    } catch (err) {
-      console.error('[Bot] Error during presenter pick:', err.response?.data ?? err.message)
+    if (!participants.length) {
+      console.warn('[Bot] No participants found — skipping pick.')
+      return
     }
+
+    const winner  = pickRandom(participants)
+    const message = buildAnnouncement(winner.name, participants.length)
+
+    lastPickResult = {
+      presenter: winner.name,
+      totalParticipants: participants.length,
+      participants: participants.map(p => p.name),
+      pickedAt: new Date().toISOString(),
+    }
+
+    hasPickedForCurrentSession = true
+    console.log(`\n${message}\n`)
   }, PICK_DELAY_SECONDS * 1000)
 }
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
-/**
- * GET /health
- * Quick check that the server is running.
- */
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
@@ -104,14 +95,20 @@ app.get('/health', (_req, res) => {
 })
 
 /**
- * POST /webhook
- * Receives all Zoom event notifications.
- * We only act on "meeting.started" for our configured meeting ID.
+ * GET /result
+ * Returns the latest pick result so you can check it from a browser.
  */
+app.get('/result', (_req, res) => {
+  if (!lastPickResult) {
+    return res.json({ status: 'waiting', message: 'No presenter picked yet.' })
+  }
+  res.json(lastPickResult)
+})
+
 app.post('/webhook', async (req, res) => {
   const { event, payload } = req.body ?? {}
 
-  // ── Handle Zoom's URL validation challenge (required when first setting up) ─
+  // ── Zoom URL validation challenge ──────────────────────────────────────────
   if (event === 'endpoint.url_validation') {
     const { plainToken } = payload
     const hash = crypto
@@ -122,87 +119,72 @@ app.post('/webhook', async (req, res) => {
     return res.json({ plainToken, encryptedToken: hash })
   }
 
-  // ── Verify signature for all other events ─────────────────────────────────
+  // ── Verify signature ──────────────────────────────────────────────────────
   if (!verifyZoomWebhook(req)) {
     console.warn('[Webhook] Signature verification failed — rejected.')
     return res.status(401).json({ error: 'Invalid signature' })
   }
 
-  // ── Only handle meeting.started ───────────────────────────────────────────
-  if (event !== 'meeting.started') {
-    return res.status(200).json({ ignored: true })
-  }
-
   const meetingId = String(payload?.object?.id ?? '').replace(/\s/g, '')
-  const targetId  = String(TARGET_MEETING_ID).replace(/\s/g, '')
 
-  console.log(`[Webhook] meeting.started — ID: ${meetingId}`)
-
-  // ── Check this is our configured meeting ──────────────────────────────────
-  if (meetingId !== targetId) {
-    console.log(`[Webhook] Ignoring — not our meeting (expected ${targetId})`)
+  // ── Ignore events for other meetings ──────────────────────────────────────
+  if (!matchesMeeting(meetingId)) {
     return res.status(200).json({ ignored: true })
   }
 
-  // ── One-shot guard — never run twice in the same session ──────────────────
-  if (hasPickedForCurrentSession) {
-    console.log('[Webhook] Already picked for this session — ignoring.')
-    return res.status(200).json({ ignored: true, reason: 'already picked' })
+  // ── meeting.started ───────────────────────────────────────────────────────
+  if (event === 'meeting.started') {
+    console.log(`[Webhook] meeting.started — ID: ${meetingId}`)
+    hasPickedForCurrentSession = false
+    lastPickResult = null
+    clearMeeting(meetingId)
+    if (pickTimer) { clearTimeout(pickTimer); pickTimer = null }
+    return res.status(200).json({ received: true })
   }
 
-  // ── Cancel any existing timer (e.g. duplicate webhook delivery) ───────────
-  if (pickTimer) {
-    clearTimeout(pickTimer)
-    pickTimer = null
+  // ── meeting.participant_joined ─────────────────────────────────────────────
+  if (event === 'meeting.participant_joined') {
+    const participant = payload?.object?.participant ?? {}
+    const count = addParticipant(meetingId, participant)
+    console.log(`[Webhook] ${participant.user_name ?? participant.participant_name} joined (${count} total)`)
+    startPickTimer(meetingId)
+    return res.status(200).json({ received: true })
   }
 
-  // ── Reset for new session when meeting re-starts ──────────────────────────
-  hasPickedForCurrentSession = false
+  // ── meeting.participant_left ───────────────────────────────────────────────
+  if (event === 'meeting.participant_left') {
+    const participant = payload?.object?.participant ?? {}
+    removeParticipant(meetingId, participant)
+    console.log(`[Webhook] ${participant.user_name ?? participant.participant_name} left`)
+    return res.status(200).json({ received: true })
+  }
 
-  // ── Acknowledge Zoom immediately (must respond within 3s) ─────────────────
-  res.status(200).json({ received: true })
-
-  // ── Start the countdown ───────────────────────────────────────────────────
-  await runPresenterPicker(meetingId)
-})
-
-/**
- * POST /webhook — meeting.ended
- * Resets the one-shot guard so the bot is ready for the next session.
- */
-app.post('/webhook-ended', async (req, res) => {
-  // In production, Zoom sends meeting.ended to the same /webhook endpoint.
-  // This is handled inline below — keeping as separate note for clarity.
-  res.status(200).json({ ok: true })
-})
-
-// Handle meeting.ended inside the main webhook route
-const _originalPost = app._router.stack.pop()
-app.post('/webhook', async (req, res, next) => {
-  const { event } = req.body ?? {}
+  // ── meeting.ended ─────────────────────────────────────────────────────────
   if (event === 'meeting.ended') {
     console.log('[Webhook] meeting.ended — resetting for next session.')
     hasPickedForCurrentSession = false
     if (pickTimer) { clearTimeout(pickTimer); pickTimer = null }
+    clearMeeting(meetingId)
     return res.status(200).json({ reset: true })
   }
-  next()
+
+  res.status(200).json({ ignored: true })
 })
-app._router.stack.push(_originalPost)
 
 // ─── Start ─────────────────────────────────────────────────────────────────
 
 if (!TARGET_MEETING_ID) {
-  console.error('[Config] ❌ ZOOM_MEETING_ID is not set in .env — bot will not respond to any meetings.')
+  console.error('[Config] ZOOM_MEETING_ID is not set in .env — bot will not respond to any meetings.')
 }
 if (!WEBHOOK_SECRET) {
-  console.error('[Config] ❌ ZOOM_WEBHOOK_SECRET_TOKEN is not set — webhooks cannot be verified.')
+  console.error('[Config] ZOOM_WEBHOOK_SECRET_TOKEN is not set — webhooks cannot be verified.')
 }
 
 app.listen(PORT, () => {
-  console.log(`\n🎤 Zoom Presenter Bot running on port ${PORT}`)
+  console.log(`\n🎤 Zoom Presenter Bot (Webhook Only) running on port ${PORT}`)
   console.log(`   Target meeting : ${TARGET_MEETING_ID || '(not configured)'}`)
-  console.log(`   Pick delay     : ${PICK_DELAY_SECONDS}s after meeting starts`)
+  console.log(`   Pick delay     : ${PICK_DELAY_SECONDS}s after first participant joins`)
   console.log(`   Webhook URL    : POST http://localhost:${PORT}/webhook`)
+  console.log(`   View result    : GET  http://localhost:${PORT}/result`)
   console.log(`   Health check   : GET  http://localhost:${PORT}/health\n`)
 })
