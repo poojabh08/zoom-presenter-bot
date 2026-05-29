@@ -1,0 +1,19 @@
+{
+  "name": "zoom-presenter-bot",
+  "version": "1.0.0",
+  "description": "Server-side bot that randomly picks a presenter 2 minutes after a Zoom meeting starts — no one needs to join or open anything.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "axios": "^1.6.2",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2"
+  }
+}
